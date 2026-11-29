@@ -72,7 +72,8 @@ The following examples demonstrate various ways to use the `UdioWrapper` to gene
 
 ```python
 auth_token = "your-auth-token-here"  # Replace this with your actual authentication token
-udio_wrapper = UdioWrapper(auth_token)
+hcaptcha_token = "your-hcaptcha-token-here" # Optional: obtain this if you encounter bot detection
+udio_wrapper = UdioWrapper(auth_token, hcaptcha_token=hcaptcha_token)
 ```
 
 1. Creating a Short Song
@@ -132,6 +133,7 @@ print("Complete song sequence generated and downloaded:", complete_song_sequence
 #### Parameters
 
 - **`auth_token`** *(Required)*: The authorization token you obtained from Udio, which is necessary for authenticating and making API requests.
+- **`hcaptcha_token`** *(Optional)*: A token obtained from solving an hCaptcha. This may be required if Udio's API flags the request as coming from a bot.
 
 
 Each method in the `UdioWrapper` class can take several parameters to control song generation and processing. Below is a breakdown of the parameters and their usage:

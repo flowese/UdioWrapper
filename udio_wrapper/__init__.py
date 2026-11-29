@@ -12,9 +12,11 @@ import time
 
 class UdioWrapper:
     API_BASE_URL = "https://www.udio.com/api"
+    HCAPTCHA_SITEKEY = "64a15294-91ee-4e5a-865c-7f7d33961056"
 
-    def __init__(self, auth_token):
+    def __init__(self, auth_token, hcaptcha_token=None):
         self.auth_token = auth_token
+        self.hcaptcha_token = hcaptcha_token
         self.all_track_ids = []
 
     def make_request(self, url, method, data=None, headers=None):
@@ -26,28 +28,30 @@ class UdioWrapper:
             response.raise_for_status()
             return response
         except requests.exceptions.RequestException as e:
-            print(f"Error making {method} request to {url}: {e}")
+            if e.response is not None:
+                print(f"Error making {method} request to {url}: {e}. Response: {e.response.text}")
+            else:
+                print(f"Error making {method} request to {url}: {e}")
             return None
 
     def get_headers(self, get_request=False):
         headers = {
             "Accept": "application/json, text/plain, */*" if get_request else "application/json",
+            "Accept-Language": "en-US,en;q=0.9",
             "Content-Type": "application/json",
-            "Cookie": f"; sb-api-auth-token={self.auth_token}",
+            "Cookie": f"sb-api-auth-token={self.auth_token}",
             "Origin": "https://www.udio.com",
             "Referer": "https://www.udio.com/my-creations",
-            "User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/123.0.0.0 Safari/537.36",
+            "User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/125.0.0.0 Safari/537.36",
             "Sec-Fetch-Site": "same-origin",
             "Sec-Fetch-Mode": "cors",
-            "Sec-Fetch-Dest": "empty"
+            "Sec-Fetch-Dest": "empty",
+            "sec-ch-ua": '"Google Chrome";v="125", "Chromium";v="125", "Not.A/Brand";v="24"',
+            "sec-ch-ua-mobile": "?0",
+            "sec-ch-ua-platform": '"macOS"',
         }
-        if not get_request:
-            headers.update({
-                "sec-ch-ua": '"Google Chrome";v="123", "Not:A-Brand";v="8", "Chromium";v="123"',
-                "sec-ch-ua-mobile": "?0",
-                "sec-ch-ua-platform": '"macOS"',
-                "sec-fetch-dest": "empty"
-            })
+        if self.hcaptcha_token:
+            headers["x-hcaptcha-response"] = self.hcaptcha_token
         return headers
 
     def create_complete_song(self, short_prompt, extend_prompts, outro_prompt, seed=-1, custom_lyrics_short=None, custom_lyrics_extend=None, custom_lyrics_outro=None, num_extensions=1):
@@ -138,7 +142,11 @@ class UdioWrapper:
     def generate_song(self, prompt, seed, custom_lyrics=None):
         url = f"{self.API_BASE_URL}/generate-proxy"
         headers = self.get_headers()
-        data = {"prompt": prompt, "samplerOptions": {"seed": seed}}
+        data = {
+            "prompt": prompt,
+            "samplerOptions": {"seed": seed},
+            "model_version": "model-v1"
+        }
         if custom_lyrics:
             data["lyricInput"] = custom_lyrics
         response = self.make_request(url, 'POST', data, headers)
@@ -154,7 +162,8 @@ class UdioWrapper:
                 "audio_conditioning_path": audio_conditioning_path,
                 "audio_conditioning_song_id": audio_conditioning_song_id,
                 "audio_conditioning_type": "continuation"
-            }
+            },
+            "model_version": "model-v1"
         }
         if custom_lyrics:
             data["lyricInput"] = custom_lyrics
@@ -172,7 +181,8 @@ class UdioWrapper:
                 "audio_conditioning_song_id": audio_conditioning_song_id,
                 "audio_conditioning_type": "continuation",
                 "crop_start_time": 0.9
-            }
+            },
+            "model_version": "model-v1"
         }
         if custom_lyrics:
             data["lyricInput"] = custom_lyrics
