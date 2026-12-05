@@ -13,8 +13,17 @@ import time
 class UdioWrapper:
     API_BASE_URL = "https://www.udio.com/api"
 
-    def __init__(self, auth_token):
+    def __init__(self, auth_token, captcha_token=None, captcha_token_provider=None):
         self.auth_token = auth_token
+        # Udio's /api/generate-proxy endpoint is protected by hCaptcha: calls
+        # without a valid token are rejected with a 500 error (issue #7).
+        # ``captcha_token`` is a single-use hCaptcha token obtained beforehand;
+        # ``captcha_token_provider`` is a zero-argument callable returning a
+        # fresh token on demand (e.g. backed by a solver service, see
+        # ``two_captcha_provider`` below). The provider takes precedence
+        # because hCaptcha tokens expire quickly and cannot be reused.
+        self.captcha_token = captcha_token
+        self.captcha_token_provider = captcha_token_provider
         self.all_track_ids = []
 
     def make_request(self, url, method, data=None, headers=None):
@@ -27,7 +36,50 @@ class UdioWrapper:
             return response
         except requests.exceptions.RequestException as e:
             print(f"Error making {method} request to {url}: {e}")
+            # Surface the response body: Udio's error payload (e.g. the
+            # hCaptcha requirement behind the generate-proxy 500) is the only
+            # place that explains *why* the request failed.
+            if getattr(e, "response", None) is not None:
+                body = (e.response.text or "").strip()
+                if body:
+                    print(f"Response body: {body[:500]}")
             return None
+
+    def _resolve_captcha_token(self):
+        """Return a fresh hCaptcha token, or None if none is configured."""
+        if callable(self.captcha_token_provider):
+            try:
+                return self.captcha_token_provider()
+            except Exception as e:
+                print(f"Captcha token provider failed: {e}")
+                return None
+        return self.captcha_token
+
+    def _post_generate(self, data):
+        """POST a generation payload to /generate-proxy with hCaptcha handling.
+
+        Attaches ``captchaToken`` when a token is available. If the call
+        fails and a token provider is configured but its token was not used
+        yet (e.g. only a stale static token was), fetch a fresh token and
+        retry exactly once.
+        """
+        url = f"{self.API_BASE_URL}/generate-proxy"
+        headers = self.get_headers()
+        token = self.captcha_token
+        used_provider_token = False
+        if token is None and self.captcha_token_provider:
+            token = self._resolve_captcha_token()
+            used_provider_token = token is not None
+        payload = dict(data)
+        if token:
+            payload["captchaToken"] = token
+        response = self.make_request(url, 'POST', payload, headers)
+        if response is None and not used_provider_token and self.captcha_token_provider:
+            fresh = self._resolve_captcha_token()
+            if fresh:
+                payload["captchaToken"] = fresh
+                response = self.make_request(url, 'POST', payload, headers)
+        return response.json() if response else None
 
     def get_headers(self, get_request=False):
         headers = {
@@ -136,17 +188,12 @@ class UdioWrapper:
         return self.process_songs(outro_track_ids, "outro_songs")
 
     def generate_song(self, prompt, seed, custom_lyrics=None):
-        url = f"{self.API_BASE_URL}/generate-proxy"
-        headers = self.get_headers()
         data = {"prompt": prompt, "samplerOptions": {"seed": seed}}
         if custom_lyrics:
             data["lyricInput"] = custom_lyrics
-        response = self.make_request(url, 'POST', data, headers)
-        return response.json() if response else None
+        return self._post_generate(data)
 
     def generate_extend_song(self, prompt, seed, audio_conditioning_path, audio_conditioning_song_id, custom_lyrics=None):
-        url = f"{self.API_BASE_URL}/generate-proxy"
-        headers = self.get_headers()
         data = {
             "prompt": prompt,
             "samplerOptions": {
@@ -158,12 +205,9 @@ class UdioWrapper:
         }
         if custom_lyrics:
             data["lyricInput"] = custom_lyrics
-        response = self.make_request(url, 'POST', data, headers)
-        return response.json() if response else None
+        return self._post_generate(data)
 
     def generate_outro(self, prompt, seed, audio_conditioning_path, audio_conditioning_song_id, custom_lyrics=None):
-        url = f"{self.API_BASE_URL}/generate-proxy"
-        headers = self.get_headers()
         data = {
             "prompt": prompt,
             "samplerOptions": {
@@ -176,8 +220,7 @@ class UdioWrapper:
         }
         if custom_lyrics:
             data["lyricInput"] = custom_lyrics
-        response = self.make_request(url, 'POST', data, headers)
-        return response.json() if response else None
+        return self._post_generate(data)
 
     def process_songs(self, track_ids, folder):
         """Function to process generated songs, wait until they are ready, and download them."""
@@ -219,4 +262,48 @@ class UdioWrapper:
             print(f"Downloaded {song_title} with url {song_url} to {file_path}")
         except requests.exceptions.RequestException as e:
             print(f"Failed to download the song. Error: {e}")
+
+
+def two_captcha_provider(api_key, sitekey, page_url="https://www.udio.com/create",
+                         poll_interval=5, timeout=120):
+    """Build a captcha_token_provider backed by the 2captcha solver service.
+
+    Returns a zero-argument callable that requests a fresh hCaptcha token for
+    Udio's challenge and blocks until the solver delivers it. ``sitekey`` is
+    the hCaptcha sitekey of Udio's generation page (inspect the page's
+    hCaptcha widget to find it). Usage::
+
+        wrapper = UdioWrapper(auth_token, captcha_token_provider=two_captcha_provider(KEY, SITEKEY))
+    """
+    def _solve():
+        created = requests.post(
+            "https://api.2captcha.com/createTask",
+            json={
+                "clientKey": api_key,
+                "task": {
+                    "type": "HCaptchaTaskProxyless",
+                    "websiteURL": page_url,
+                    "websiteKey": sitekey,
+                },
+            },
+            timeout=30,
+        ).json()
+        if created.get("errorId"):
+            raise RuntimeError(f"2captcha createTask failed: {created}")
+        task_id = created["taskId"]
+        deadline = time.time() + timeout
+        while time.time() < deadline:
+            time.sleep(poll_interval)
+            result = requests.post(
+                "https://api.2captcha.com/getTaskResult",
+                json={"clientKey": api_key, "taskId": task_id},
+                timeout=30,
+            ).json()
+            if result.get("errorId"):
+                raise RuntimeError(f"2captcha getTaskResult failed: {result}")
+            if result.get("status") == "ready":
+                return result["solution"]["gRecaptchaResponse"]
+        raise TimeoutError("2captcha did not solve the hCaptcha in time")
+
+    return _solve
 
