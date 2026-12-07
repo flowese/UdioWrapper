@@ -62,6 +62,23 @@ pip install git+https://github.com/flowese/UdioWrapper.git
 
 ![Udio Wrapper](screen_cookies.jpeg)
 
+### hCaptcha (fixes `500 Server Error` on `/api/generate-proxy`)
+
+Udio now requires an hCaptcha token on every generation request. Without one, `generate-proxy` answers with `500 Server Error: Internal Server Error`. Use one of these options:
+
+```python
+# Solve the hCaptcha automatically with 2Captcha (https://2captcha.com)
+udio_wrapper = UdioWrapper(auth_token, twocaptcha_api_key="your-2captcha-api-key")
+
+# Use your own solver: any callable that returns a fresh hCaptcha token
+udio_wrapper = UdioWrapper(auth_token, captcha_solver=my_solver_function)
+
+# Or pass a token you solved by hand (each token works for one request only)
+udio_wrapper = UdioWrapper(auth_token, captcha_token="your-hcaptcha-token")
+```
+
+If Udio changes its hCaptcha site key, pass the new one with `hcaptcha_sitekey="..."`.
+
 ### Usage
 
 To use `udio_wrapper`, import the `UdioWrapper` class and provide the necessary parameters.
@@ -132,6 +149,10 @@ print("Complete song sequence generated and downloaded:", complete_song_sequence
 #### Parameters
 
 - **`auth_token`** *(Required)*: The authorization token you obtained from Udio, which is necessary for authenticating and making API requests.
+- **`twocaptcha_api_key`** *(Optional)*: 2Captcha API key used to solve Udio's hCaptcha automatically.
+- **`captcha_solver`** *(Optional)*: A callable that returns a fresh hCaptcha token for each generation request.
+- **`captcha_token`** *(Optional)*: A single-use hCaptcha token solved manually.
+- **`hcaptcha_sitekey`** *(Optional)*: Overrides the default Udio hCaptcha site key.
 
 
 Each method in the `UdioWrapper` class can take several parameters to control song generation and processing. Below is a breakdown of the parameters and their usage:

@@ -12,10 +12,86 @@ import time
 
 class UdioWrapper:
     API_BASE_URL = "https://www.udio.com/api"
+    HCAPTCHA_SITEKEY = "2945592b-1928-43a9-8473-7e7fed3d752e"
+    HCAPTCHA_PAGE_URL = "https://www.udio.com/"
+    TWOCAPTCHA_URL = "https://2captcha.com"
 
-    def __init__(self, auth_token):
+    def __init__(self, auth_token, captcha_token=None, captcha_solver=None, twocaptcha_api_key=None, hcaptcha_sitekey=None):
+        """
+        Udio requires an hCaptcha token on every generation request, otherwise
+        /api/generate-proxy answers with "500 Internal Server Error".
+        Provide one of:
+          - captcha_token: a token solved manually (single use).
+          - captcha_solver: a callable returning a fresh hCaptcha token.
+          - twocaptcha_api_key: a 2Captcha API key to solve the hCaptcha automatically.
+        """
         self.auth_token = auth_token
+        self.captcha_token = captcha_token
+        self.captcha_solver = captcha_solver
+        self.twocaptcha_api_key = twocaptcha_api_key
+        self.hcaptcha_sitekey = hcaptcha_sitekey or self.HCAPTCHA_SITEKEY
         self.all_track_ids = []
+
+    def solve_captcha_2captcha(self, timeout=180):
+        """Solves Udio's hCaptcha with the 2Captcha service and returns the token."""
+        try:
+            response = requests.post(f"{self.TWOCAPTCHA_URL}/in.php", data={
+                "key": self.twocaptcha_api_key,
+                "method": "hcaptcha",
+                "sitekey": self.hcaptcha_sitekey,
+                "pageurl": self.HCAPTCHA_PAGE_URL,
+                "json": 1
+            })
+            response.raise_for_status()
+            result = response.json()
+            if result.get("status") != 1:
+                print(f"Error submitting hCaptcha to 2Captcha: {result.get('request')}")
+                return None
+            captcha_id = result["request"]
+            deadline = time.time() + timeout
+            while time.time() < deadline:
+                time.sleep(5)
+                response = requests.get(f"{self.TWOCAPTCHA_URL}/res.php", params={
+                    "key": self.twocaptcha_api_key,
+                    "action": "get",
+                    "id": captcha_id,
+                    "json": 1
+                })
+                response.raise_for_status()
+                result = response.json()
+                if result.get("status") == 1:
+                    return result["request"]
+                if result.get("request") != "CAPCHA_NOT_READY":
+                    print(f"Error solving hCaptcha with 2Captcha: {result.get('request')}")
+                    return None
+            print("Timed out waiting for 2Captcha to solve the hCaptcha.")
+            return None
+        except (requests.exceptions.RequestException, ValueError) as e:
+            print(f"Error solving hCaptcha with 2Captcha: {e}")
+            return None
+
+    def get_captcha_token(self):
+        """Returns an hCaptcha token for a generation request, or None if none is available."""
+        if self.captcha_solver:
+            return self.captcha_solver()
+        if self.twocaptcha_api_key:
+            print("Solving hCaptcha with 2Captcha...")
+            return self.solve_captcha_2captcha()
+        if self.captcha_token:
+            token, self.captcha_token = self.captcha_token, None  # tokens are single use
+            return token
+        print("Warning: no hCaptcha token configured; Udio will likely reject the request with a 500 error. "
+              "Pass captcha_token, captcha_solver or twocaptcha_api_key to UdioWrapper.")
+        return None
+
+    def generate_request(self, data):
+        url = f"{self.API_BASE_URL}/generate-proxy"
+        headers = self.get_headers()
+        captcha_token = self.get_captcha_token()
+        if captcha_token:
+            data["captchaToken"] = captcha_token
+        response = self.make_request(url, 'POST', data, headers)
+        return response.json() if response else None
 
     def make_request(self, url, method, data=None, headers=None):
         try:
@@ -136,17 +212,12 @@ class UdioWrapper:
         return self.process_songs(outro_track_ids, "outro_songs")
 
     def generate_song(self, prompt, seed, custom_lyrics=None):
-        url = f"{self.API_BASE_URL}/generate-proxy"
-        headers = self.get_headers()
         data = {"prompt": prompt, "samplerOptions": {"seed": seed}}
         if custom_lyrics:
             data["lyricInput"] = custom_lyrics
-        response = self.make_request(url, 'POST', data, headers)
-        return response.json() if response else None
+        return self.generate_request(data)
 
     def generate_extend_song(self, prompt, seed, audio_conditioning_path, audio_conditioning_song_id, custom_lyrics=None):
-        url = f"{self.API_BASE_URL}/generate-proxy"
-        headers = self.get_headers()
         data = {
             "prompt": prompt,
             "samplerOptions": {
@@ -158,12 +229,9 @@ class UdioWrapper:
         }
         if custom_lyrics:
             data["lyricInput"] = custom_lyrics
-        response = self.make_request(url, 'POST', data, headers)
-        return response.json() if response else None
+        return self.generate_request(data)
 
     def generate_outro(self, prompt, seed, audio_conditioning_path, audio_conditioning_song_id, custom_lyrics=None):
-        url = f"{self.API_BASE_URL}/generate-proxy"
-        headers = self.get_headers()
         data = {
             "prompt": prompt,
             "samplerOptions": {
@@ -176,8 +244,7 @@ class UdioWrapper:
         }
         if custom_lyrics:
             data["lyricInput"] = custom_lyrics
-        response = self.make_request(url, 'POST', data, headers)
-        return response.json() if response else None
+        return self.generate_request(data)
 
     def process_songs(self, track_ids, folder):
         """Function to process generated songs, wait until they are ready, and download them."""
