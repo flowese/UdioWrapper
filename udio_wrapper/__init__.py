@@ -13,27 +13,67 @@ import time
 class UdioWrapper:
     API_BASE_URL = "https://www.udio.com/api"
 
-    def __init__(self, auth_token):
+    def __init__(self, auth_token, captcha_token=None, captcha_solver=None, timeout=30):
         self.auth_token = auth_token
+        self.captcha_token = captcha_token or os.environ.get("UDIO_CAPTCHA_TOKEN")
+        self.captcha_solver = captcha_solver
+        self.timeout = timeout
         self.all_track_ids = []
 
-    def make_request(self, url, method, data=None, headers=None):
-        try:
-            if method == 'POST':
-                response = requests.post(url, headers=headers, json=data)
-            else:
-                response = requests.get(url, headers=headers)
-            response.raise_for_status()
-            return response
-        except requests.exceptions.RequestException as e:
-            print(f"Error making {method} request to {url}: {e}")
-            return None
+    def _resolve_captcha_token(self, explicit_token=None, force_refresh=False):
+        if explicit_token:
+            return explicit_token
+        if self.captcha_solver is not None and (force_refresh or not self.captcha_token):
+            solved = self.captcha_solver()
+            if solved:
+                self.captcha_token = solved
+        return self.captcha_token
+
+    def make_request(self, url, method, data=None, headers=None, max_retries=1):
+        attempts = max(1, 1 + max_retries)
+        for attempt in range(attempts):
+            try:
+                if method == 'POST':
+                    response = requests.post(url, headers=headers, json=data, timeout=self.timeout)
+                else:
+                    response = requests.get(url, headers=headers, timeout=self.timeout)
+                response.raise_for_status()
+                return response
+            except requests.exceptions.HTTPError as e:
+                resp = e.response
+                status = resp.status_code if resp is not None else "unknown"
+                body_snippet = (resp.text or "").strip()[:300] if resp is not None else ""
+                print(f"Error making {method} request to {url}: HTTP {status} - {e}")
+                if body_snippet:
+                    print(f"Server response: {body_snippet}")
+
+                is_generate_proxy = url.endswith("/generate-proxy")
+                if is_generate_proxy and status in (403, 422, 500):
+                    if self.captcha_solver is not None and attempt + 1 < attempts and isinstance(data, dict):
+                        new_token = self._resolve_captcha_token(force_refresh=True)
+                        if new_token:
+                            data = dict(data)
+                            data["captchaToken"] = new_token
+                            continue
+                    if not (isinstance(data, dict) and data.get("captchaToken")):
+                        print(
+                            "Hint: Udio /generate-proxy often returns 500/403 when an hCaptcha token is missing or expired. "
+                            "Pass captcha_token=... or a captcha_solver callback to UdioWrapper(...)."
+                        )
+                return None
+            except requests.exceptions.RequestException as e:
+                print(f"Error making {method} request to {url}: {e}")
+                if attempt + 1 < attempts:
+                    time.sleep(1)
+                    continue
+                return None
+        return None
 
     def get_headers(self, get_request=False):
         headers = {
             "Accept": "application/json, text/plain, */*" if get_request else "application/json",
             "Content-Type": "application/json",
-            "Cookie": f"; sb-api-auth-token={self.auth_token}",
+            "Cookie": f"sb-api-auth-token={self.auth_token}",
             "Origin": "https://www.udio.com",
             "Referer": "https://www.udio.com/my-creations",
             "User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/123.0.0.0 Safari/537.36",
@@ -50,12 +90,12 @@ class UdioWrapper:
             })
         return headers
 
-    def create_complete_song(self, short_prompt, extend_prompts, outro_prompt, seed=-1, custom_lyrics_short=None, custom_lyrics_extend=None, custom_lyrics_outro=None, num_extensions=1):
+    def create_complete_song(self, short_prompt, extend_prompts, outro_prompt, seed=-1, custom_lyrics_short=None, custom_lyrics_extend=None, custom_lyrics_outro=None, num_extensions=1, captcha_token=None):
         print("Starting the generation of the complete song sequence...")
 
         # Generate the short song
         print("Generating the short song...")
-        short_song_result = self.create_song(short_prompt, seed, custom_lyrics_short)
+        short_song_result = self.create_song(short_prompt, seed, custom_lyrics_short, captcha_token=captcha_token)
         if not short_song_result:
             print("Error generating the short song.")
             return None
@@ -78,7 +118,8 @@ class UdioWrapper:
                 seed,
                 audio_conditioning_path=last_song_result[0]['song_path'],
                 audio_conditioning_song_id=last_song_result[0]['id'],
-                custom_lyrics=lyrics
+                custom_lyrics=lyrics,
+                captcha_token=captcha_token
             )
             if not extend_song_result:
                 print(f"Error generating extend song {i + 1}.")
@@ -94,7 +135,8 @@ class UdioWrapper:
             seed,
             audio_conditioning_path=last_song_result[0]['song_path'],
             audio_conditioning_song_id=last_song_result[0]['id'],
-            custom_lyrics=custom_lyrics_outro
+            custom_lyrics=custom_lyrics_outro,
+            captcha_token=captcha_token
         )
         if not outro_song_result:
             print("Error generating the outro.")
@@ -107,17 +149,17 @@ class UdioWrapper:
             "outro_song": outro_song_result
         }
 
-    def create_song(self, prompt, seed=-1, custom_lyrics=None):
-        song_result = self.generate_song(prompt, seed, custom_lyrics)
+    def create_song(self, prompt, seed=-1, custom_lyrics=None, captcha_token=None):
+        song_result = self.generate_song(prompt, seed, custom_lyrics, captcha_token=captcha_token)
         if not song_result:
             return None
         track_ids = song_result.get('track_ids', [])
         self.all_track_ids.extend(track_ids)
         return self.process_songs(track_ids, "short_songs")
 
-    def extend(self, prompt, seed=-1, audio_conditioning_path=None, audio_conditioning_song_id=None, custom_lyrics=None):
+    def extend(self, prompt, seed=-1, audio_conditioning_path=None, audio_conditioning_song_id=None, custom_lyrics=None, captcha_token=None):
         extend_song_result = self.generate_extend_song(
-            prompt, seed, audio_conditioning_path, audio_conditioning_song_id, custom_lyrics
+            prompt, seed, audio_conditioning_path, audio_conditioning_song_id, custom_lyrics, captcha_token=captcha_token
         )
         if not extend_song_result:
             return None
@@ -125,9 +167,9 @@ class UdioWrapper:
         self.all_track_ids.extend(extend_track_ids)
         return self.process_songs(extend_track_ids, "extend_songs")
 
-    def add_outro(self, prompt, seed=-1, audio_conditioning_path=None, audio_conditioning_song_id=None, custom_lyrics=None):
+    def add_outro(self, prompt, seed=-1, audio_conditioning_path=None, audio_conditioning_song_id=None, custom_lyrics=None, captcha_token=None):
         outro_result = self.generate_outro(
-            prompt, seed, audio_conditioning_path, audio_conditioning_song_id, custom_lyrics
+            prompt, seed, audio_conditioning_path, audio_conditioning_song_id, custom_lyrics, captcha_token=captcha_token
         )
         if not outro_result:
             return None
@@ -135,16 +177,19 @@ class UdioWrapper:
         self.all_track_ids.extend(outro_track_ids)
         return self.process_songs(outro_track_ids, "outro_songs")
 
-    def generate_song(self, prompt, seed, custom_lyrics=None):
+    def generate_song(self, prompt, seed, custom_lyrics=None, captcha_token=None):
         url = f"{self.API_BASE_URL}/generate-proxy"
         headers = self.get_headers()
         data = {"prompt": prompt, "samplerOptions": {"seed": seed}}
         if custom_lyrics:
             data["lyricInput"] = custom_lyrics
+        token = self._resolve_captcha_token(captcha_token)
+        if token:
+            data["captchaToken"] = token
         response = self.make_request(url, 'POST', data, headers)
         return response.json() if response else None
 
-    def generate_extend_song(self, prompt, seed, audio_conditioning_path, audio_conditioning_song_id, custom_lyrics=None):
+    def generate_extend_song(self, prompt, seed, audio_conditioning_path, audio_conditioning_song_id, custom_lyrics=None, captcha_token=None):
         url = f"{self.API_BASE_URL}/generate-proxy"
         headers = self.get_headers()
         data = {
@@ -158,10 +203,13 @@ class UdioWrapper:
         }
         if custom_lyrics:
             data["lyricInput"] = custom_lyrics
+        token = self._resolve_captcha_token(captcha_token)
+        if token:
+            data["captchaToken"] = token
         response = self.make_request(url, 'POST', data, headers)
         return response.json() if response else None
 
-    def generate_outro(self, prompt, seed, audio_conditioning_path, audio_conditioning_song_id, custom_lyrics=None):
+    def generate_outro(self, prompt, seed, audio_conditioning_path, audio_conditioning_song_id, custom_lyrics=None, captcha_token=None):
         url = f"{self.API_BASE_URL}/generate-proxy"
         headers = self.get_headers()
         data = {
@@ -176,6 +224,9 @@ class UdioWrapper:
         }
         if custom_lyrics:
             data["lyricInput"] = custom_lyrics
+        token = self._resolve_captcha_token(captcha_token)
+        if token:
+            data["captchaToken"] = token
         response = self.make_request(url, 'POST', data, headers)
         return response.json() if response else None
 
