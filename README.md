@@ -57,10 +57,35 @@ pip install git+https://github.com/flowese/UdioWrapper.git
    - In Chrome: `Ctrl+Shift+I` or `F12` on Windows, `Cmd+Option+I` on Mac.
 3. Go to the `Application` tab.
 4. On the left panel, locate and click on `Cookies`, then select the Ideogram website.
-5. Find the cookie named `sb-api-auth-token`.
-6. Click on `sb-api-auth-token` and copy the value in the `Value` field.
+5. Find the cookie named `sb-api-auth-token` (or the `sb-ssr-production-auth-token.0` /
+   `sb-ssr-production-auth-token.1` pair, which also work).
+6. Click on the cookie and copy the value in the `Value` field.
 
 ![Udio Wrapper](screen_cookies.jpeg)
+
+`UdioWrapper` also accepts a whole cookie string
+(`"name=value; name2=value2"`), and falls back to the `UDIO_AUTH_TOKEN`
+environment variable when no token is passed.
+
+### Human verification (hCaptcha)
+
+Udio asks for an hCaptcha token on generation, which is the `500 Server Error`
+behind this issue. The wrapper asks Udio whether a token is required
+(`GET /api/generate-proxy/captcha`) and, when it is, attaches one. Supply it
+either as a fixed token or through a solver callback that returns a fresh one:
+
+```python
+# A token you solved yourself, e.g. in the browser.
+udio_wrapper = UdioWrapper(auth_token, captcha_token="P1_eyJ...")
+
+# A solver callback; called when Udio asks, and once more if a request is
+# rejected, then the call is retried.
+udio_wrapper = UdioWrapper(auth_token, captcha_solver=my_hcaptcha_solver)
+```
+
+`UDIO_CAPTCHA_TOKEN` is read when neither is given. `verify_captcha=False`
+skips the extra check request. A 500 now prints the status and the server's
+own message, so a rejection says why instead of only "500 Server Error".
 
 ### Usage
 
@@ -131,7 +156,15 @@ print("Complete song sequence generated and downloaded:", complete_song_sequence
 
 #### Parameters
 
-- **`auth_token`** *(Required)*: The authorization token you obtained from Udio, which is necessary for authenticating and making API requests.
+- **`auth_token`** *(Required)*: The authorization cookie value you obtained from Udio, which is necessary for authenticating and making API requests.
+
+Constructor options:
+
+- **`captcha_token`**: a fixed hCaptcha token, used while it lasts.
+- **`captcha_solver`**: callable returning a fresh hCaptcha token.
+- **`model_type`**: Udio model, default `udio32-v1.5` (`udio130-v1.5` is also valid; 130 models cannot extend).
+- **`timeout`**: per-request timeout in seconds, default 60.
+- **`verify_captcha`**: set `False` to skip the captcha-required check.
 
 
 Each method in the `UdioWrapper` class can take several parameters to control song generation and processing. Below is a breakdown of the parameters and their usage:
