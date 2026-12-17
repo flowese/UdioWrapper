@@ -62,6 +62,26 @@ pip install git+https://github.com/flowese/UdioWrapper.git
 
 ![Udio Wrapper](screen_cookies.jpeg)
 
+### hCaptcha and the `500 Server Error`
+
+Udio may ask for an hCaptcha token before it accepts a generation. The wrapper
+checks this first (`GET /api/generate-proxy/captcha`). If Udio asks for a token
+and you did not give one, it raises `CaptchaRequiredError` instead of failing
+with a bare `500 Server Error`. Udio accepts each token only once.
+
+```python
+from udio_wrapper import UdioWrapper, CaptchaRequiredError
+
+udio_wrapper = UdioWrapper(auth_token, captcha_token="P1_...")  # optional
+udio_wrapper.set_captcha_token("P1_...")  # or set a new one before each generation
+```
+
+The wrapper does not solve captchas. If a request fails, the error now includes
+the server's response body, so you can see why.
+
+Optional constructor arguments: `model_type` (default `udio32-v1.5`) and
+`timeout` (seconds per request, default `60`).
+
 ### Usage
 
 To use `udio_wrapper`, import the `UdioWrapper` class and provide the necessary parameters.
