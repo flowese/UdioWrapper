@@ -10,21 +10,42 @@ import requests
 import os
 import time
 
+class CaptchaRequiredError(Exception):
+    """Raised when Udio asks for an hCaptcha token and none was given."""
+
+
 class UdioWrapper:
     API_BASE_URL = "https://www.udio.com/api"
+    DEFAULT_MODEL = "udio32-v1.5"
+    OUTRO_SECTION_START = 0.9
 
-    def __init__(self, auth_token):
+    def __init__(self, auth_token, captcha_token=None, model_type=DEFAULT_MODEL, timeout=60):
         self.auth_token = auth_token
+        self.captcha_token = captcha_token
+        self.model_type = model_type
+        self.timeout = timeout
         self.all_track_ids = []
+
+    def set_captcha_token(self, token):
+        """Set the hCaptcha token for the next generation request.
+
+        Udio accepts each token once, so set a new one before each generation
+        when Udio asks for it.
+        """
+        self.captcha_token = token
 
     def make_request(self, url, method, data=None, headers=None):
         try:
             if method == 'POST':
-                response = requests.post(url, headers=headers, json=data)
+                response = requests.post(url, headers=headers, json=data, timeout=self.timeout)
             else:
-                response = requests.get(url, headers=headers)
+                response = requests.get(url, headers=headers, timeout=self.timeout)
             response.raise_for_status()
             return response
+        except requests.exceptions.HTTPError as e:
+            body = (e.response.text or "").strip()[:500] if e.response is not None else ""
+            print(f"Error making {method} request to {url}: {e}" + (f" | Response: {body}" if body else ""))
+            return None
         except requests.exceptions.RequestException as e:
             print(f"Error making {method} request to {url}: {e}")
             return None
@@ -33,7 +54,7 @@ class UdioWrapper:
         headers = {
             "Accept": "application/json, text/plain, */*" if get_request else "application/json",
             "Content-Type": "application/json",
-            "Cookie": f"; sb-api-auth-token={self.auth_token}",
+            "Cookie": f"sb-api-auth-token={self.auth_token}",
             "Origin": "https://www.udio.com",
             "Referer": "https://www.udio.com/my-creations",
             "User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/123.0.0.0 Safari/537.36",
@@ -135,49 +156,74 @@ class UdioWrapper:
         self.all_track_ids.extend(outro_track_ids)
         return self.process_songs(outro_track_ids, "outro_songs")
 
-    def generate_song(self, prompt, seed, custom_lyrics=None):
+    def requires_captcha(self):
+        """Ask Udio whether the next generation needs an hCaptcha token."""
+        url = f"{self.API_BASE_URL}/generate-proxy/captcha"
+        response = self.make_request(url, 'GET', None, self.get_headers(True))
+        if response is None:
+            return False
+        try:
+            return bool(response.json().get("required", False))
+        except ValueError:
+            return False
+
+    def build_gen_params(self, prompt, seed=-1, custom_lyrics=None, config=None, **extra):
+        """Build the `gen_params` object that /api/generate-proxy expects."""
+        gen_params = {
+            "prompt": prompt,
+            "seed": seed,
+            "model_type": self.model_type,
+            "lyrics": custom_lyrics or "",
+            "lyrics_type": "user" if custom_lyrics else "generate",
+            "config": config or {"mode": "regular"},
+        }
+        gen_params.update(extra)
+        return gen_params
+
+    def submit_generation(self, gen_params):
+        """POST a generation to Udio, adding the hCaptcha token when Udio asks for one."""
+        data = {"gen_params": gen_params}
+        if self.requires_captcha():
+            if not self.captcha_token:
+                raise CaptchaRequiredError(
+                    "Udio requires an hCaptcha token for this generation. "
+                    "Pass captcha_token=... to UdioWrapper or call set_captcha_token() first."
+                )
+            data["captchaToken"] = self.captcha_token
+            self.captcha_token = None  # Udio accepts each token only once.
+
         url = f"{self.API_BASE_URL}/generate-proxy"
-        headers = self.get_headers()
-        data = {"prompt": prompt, "samplerOptions": {"seed": seed}}
-        if custom_lyrics:
-            data["lyricInput"] = custom_lyrics
-        response = self.make_request(url, 'POST', data, headers)
+        response = self.make_request(url, 'POST', data, self.get_headers())
         return response.json() if response else None
+
+    @staticmethod
+    def continuation_config(audio_conditioning_song_id):
+        if not audio_conditioning_song_id:
+            raise ValueError("audio_conditioning_song_id is required to extend a song or add an outro.")
+        return {
+            "mode": "continuation",
+            "source": {"source_type": "song", "song_id": audio_conditioning_song_id},
+        }
+
+    def generate_song(self, prompt, seed, custom_lyrics=None):
+        return self.submit_generation(self.build_gen_params(prompt, seed, custom_lyrics))
 
     def generate_extend_song(self, prompt, seed, audio_conditioning_path, audio_conditioning_song_id, custom_lyrics=None):
-        url = f"{self.API_BASE_URL}/generate-proxy"
-        headers = self.get_headers()
-        data = {
-            "prompt": prompt,
-            "samplerOptions": {
-                "seed": seed,
-                "audio_conditioning_path": audio_conditioning_path,
-                "audio_conditioning_song_id": audio_conditioning_song_id,
-                "audio_conditioning_type": "continuation"
-            }
-        }
-        if custom_lyrics:
-            data["lyricInput"] = custom_lyrics
-        response = self.make_request(url, 'POST', data, headers)
-        return response.json() if response else None
+        # audio_conditioning_path is kept for backwards compatibility; Udio now
+        # identifies the source song by its id only.
+        gen_params = self.build_gen_params(
+            prompt, seed, custom_lyrics,
+            config=self.continuation_config(audio_conditioning_song_id),
+        )
+        return self.submit_generation(gen_params)
 
     def generate_outro(self, prompt, seed, audio_conditioning_path, audio_conditioning_song_id, custom_lyrics=None):
-        url = f"{self.API_BASE_URL}/generate-proxy"
-        headers = self.get_headers()
-        data = {
-            "prompt": prompt,
-            "samplerOptions": {
-                "seed": seed,
-                "audio_conditioning_path": audio_conditioning_path,
-                "audio_conditioning_song_id": audio_conditioning_song_id,
-                "audio_conditioning_type": "continuation",
-                "crop_start_time": 0.9
-            }
-        }
-        if custom_lyrics:
-            data["lyricInput"] = custom_lyrics
-        response = self.make_request(url, 'POST', data, headers)
-        return response.json() if response else None
+        gen_params = self.build_gen_params(
+            prompt, seed, custom_lyrics,
+            config=self.continuation_config(audio_conditioning_song_id),
+            song_section_start=self.OUTRO_SECTION_START,
+        )
+        return self.submit_generation(gen_params)
 
     def process_songs(self, track_ids, folder):
         """Function to process generated songs, wait until they are ready, and download them."""
