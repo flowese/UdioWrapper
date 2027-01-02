@@ -56,11 +56,48 @@ pip install git+https://github.com/flowese/UdioWrapper.git
 2. Once registered, open your browser's inspector:
    - In Chrome: `Ctrl+Shift+I` or `F12` on Windows, `Cmd+Option+I` on Mac.
 3. Go to the `Application` tab.
-4. On the left panel, locate and click on `Cookies`, then select the Ideogram website.
-5. Find the cookie named `sb-api-auth-token`.
-6. Click on `sb-api-auth-token` and copy the value in the `Value` field.
+4. On the left panel, locate and click on `Cookies`, then select `https://www.udio.com`.
+5. Find `sb-api-auth-token` (or the `sb-ssr-production-auth-token.0` / `sb-ssr-production-auth-token.1` pair).
+6. Click the cookie and copy the value in the `Value` field. You can pass either a single token value or a full cookie string (`"name=value; name2=value2"`).
 
 ![Udio Wrapper](screen_cookies.jpeg)
+
+`UdioWrapper` also falls back to the `UDIO_AUTH_TOKEN` environment variable when no token is passed.
+
+### Human verification (hCaptcha)
+
+Udio now requires an hCaptcha token on `POST /api/generate-proxy` and expects a `gen_params` payload. By default, the wrapper checks `GET /api/generate-proxy/captcha` before generating and includes `captchaToken` only when Udio asks for it. You can supply a token in one of three ways:
+
+1. **Pre-solved token** (for example solved in your own browser):
+   ```python
+   udio = UdioWrapper(auth_token, captcha_token="P1_...")
+   # or set UDIO_CAPTCHA_TOKEN in the environment
+   ```
+2. **Your own solver callback** returning a fresh token string (either `() -> str` or
+   `(site_key, page_url) -> str`):
+   ```python
+   udio = UdioWrapper(auth_token, captcha_solver=my_solver)
+   ```
+3. **A 2Captcha/CapMonster-compatible task API** via the built-in `HCaptchaSolver`:
+   ```python
+   from udio_wrapper import HCaptchaSolver, UdioWrapper
+
+   solver = HCaptchaSolver(api_key="...", endpoint="https://api.2captcha.com")
+   udio = UdioWrapper(auth_token, captcha_solver=solver)
+   # equivalent shortcut:
+   udio = UdioWrapper(auth_token, captcha_api_key="...", captcha_endpoint="https://api.2captcha.com")
+   ```
+
+If a generation returns HTTP 500 or a captcha challenge while a solver is configured, the wrapper automatically requests a fresh token and retries once. Pass `verify_captcha=False` to skip the preflight check. If `captcha_token` is passed without a solver, a rejected token is reported with diagnostics rather than retried in a loop.
+
+The following environment variables are supported: `UDIO_AUTH_TOKEN`, `UDIO_CAPTCHA_TOKEN`,
+`UDIO_CAPTCHA_API_KEY`, `UDIO_CAPTCHA_ENDPOINT`, and `UDIO_HCAPTCHA_SITEKEY`.
+
+### Running the tests
+
+```bash
+python -m unittest discover -s tests -v
+```
 
 ### Usage
 
